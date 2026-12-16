@@ -1097,6 +1097,10 @@ def test_default_staging_rotations_generate_new_full_uuid_names(monkeypatch, met
     monkeypatch.setattr(core_uuid, "uuid4", lambda: SimpleNamespace(hex=next(generated)))
     monkeypatch.setattr(core_time, "strftime", lambda _: "20261117000000")
     monkeypatch.setattr(core_time, "sleep", lambda _: None)
+    # The stub client is None: report the new table as visible instead of polling it.
+    monkeypatch.setattr(
+        "target_bigquery.core.wait_until_table_is_visible", lambda *args, **kwargs: True
+    )
     created = []
     monkeypatch.setattr(
         BigQueryTable, "create_table", lambda instance, *args, **kwargs: created.append(instance.name)
@@ -1106,3 +1110,36 @@ def test_default_staging_rotations_generate_new_full_uuid_names(monkeypatch, met
         sink._create_overwrite_table()
     assert created == [f"orders__20261117000000__{identifier}" for identifier in identifiers]
     assert len(set(created)) == 3
+
+
+def test_wait_until_table_is_visible_polls_until_the_table_appears(monkeypatch):
+    from google.api_core.exceptions import NotFound
+
+    from target_bigquery.core import wait_until_table_is_visible
+
+    lookups = []
+
+    def get_table(table_ref):
+        lookups.append(table_ref)
+        if len(lookups) < 3:
+            raise NotFound("not visible yet")
+
+    pauses = []
+    monkeypatch.setattr(core_time, "sleep", pauses.append)
+    client = SimpleNamespace(get_table=get_table)
+    assert wait_until_table_is_visible(client, "p.d.t", timeout=5.0, interval=0.2)
+    assert lookups == ["p.d.t"] * 3
+    assert pauses == [0.2, 0.2]
+
+
+def test_wait_until_table_is_visible_gives_up_after_the_timeout(monkeypatch):
+    from google.api_core.exceptions import NotFound
+
+    from target_bigquery.core import wait_until_table_is_visible
+
+    def get_table(table_ref):
+        raise NotFound("never visible")
+
+    monkeypatch.setattr(core_time, "sleep", lambda _: pytest.fail("slept past the deadline"))
+    assert not wait_until_table_is_visible(SimpleNamespace(get_table=get_table), "p.d.t", timeout=0)
+
