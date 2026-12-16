@@ -723,3 +723,31 @@ def test_storage_write_commit_failure_retains_streams(monkeypatch, failure, endo
     with pytest.raises(RuntimeError):
         target.drain_all(is_endofpipe=endofpipe)
     assert sink.open_streams == {stream_name}
+
+
+def test_watchdog_reading_reports_pool_streams_and_main_thread():
+    target = object.__new__(TargetBigQuery)
+    target.queue = SimpleNamespace(qsize=lambda: 8)
+    target._jobs_enqueued = 12
+    alive, dead = FakeWorker(alive=True), FakeWorker(alive=False)
+    cast(Any, alive).cache = {"t1": None, "t2": None}
+    target.workers = [alive, dead]
+
+    queued, jobs, workers_alive, cached, _, main_thread = target._watchdog_reading()
+
+    assert (queued, jobs, workers_alive, cached) == (8, 12, 1, 2)
+    assert main_thread.startswith("target.py:")
+
+
+def test_watchdog_can_be_turned_off(monkeypatch):
+    import threading
+
+    import target_bigquery.target as target_module
+
+    monkeypatch.setenv(target_module.WATCHDOG_INTERVAL_ENV, "0")
+    target = object.__new__(TargetBigQuery)
+    before = threading.active_count()
+
+    target._start_watchdog()
+
+    assert threading.active_count() == before
