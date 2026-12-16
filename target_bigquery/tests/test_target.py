@@ -403,6 +403,8 @@ def test_storage_checkpoint_merges_before_state_and_rotates_destination(monkeypa
     sink.table = SimpleNamespace(project="p", dataset="d", name="stage0")
     sink.parent = "projects/p/datasets/d/tables/stage0"
     sink.merge_target = object()
+    sink._rows_since_merge = 3  # rows staged since the last checkpoint
+    sink.logger = logging.getLogger("checkpoint-test")
     target = make_target({})
     target._latest_state = {"bookmarks": {"orders": {"pos": 1}}}
     target._sinks_active = {"orders": sink}
@@ -452,6 +454,7 @@ def test_storage_checkpoint_merges_before_state_and_rotates_destination(monkeypa
         sink.process_batch({})
         assert jobs[0].parent == "projects/p/datasets/d/tables/stage1"
         events.clear()
+        sink._rows_since_merge = 1  # process_batch above staged rows into stage1
         target.drain_all()
         assert events == ["commit", "merge", "rotate", "state"]
         assert sink.parent == "projects/p/datasets/d/tables/stage2"
@@ -467,3 +470,41 @@ def test_storage_fixed_checkpoint_does_not_merge(monkeypatch):
     sink.pre_state_hook()
     assert events == ["commit"]
     assert sink.parent == "projects/p/datasets/d/tables/fixed"
+
+
+def test_checkpoint_skips_merge_for_sinks_without_new_rows(monkeypatch):
+    """A checkpoint merges and rotates only sinks that staged rows since their last merge."""
+    from types import SimpleNamespace
+
+    from target_bigquery.batch_job import BigQueryBatchJobDenormalizedSink
+
+    events = []
+    sink = object.__new__(BigQueryBatchJobDenormalizedSink)
+    sink.merge_target = "p.d.orders"
+    sink.logger = logging.getLogger("checkpoint-test")
+    monkeypatch.setattr(sink, "_get_bigquery_client", lambda: None)
+    monkeypatch.setattr(sink, "merge_table", lambda **kwargs: events.append("merge"))
+    monkeypatch.setattr(sink, "_create_overwrite_table", lambda: events.append("rotate"))
+
+    sink.pre_state_hook()
+    assert events == []
+
+    monkeypatch.setattr("singer_sdk.sinks.core.Sink.start_drain", lambda self: {})
+    sink._batch_records_read = 7
+    sink.start_drain()
+    sink.pre_state_hook()
+    assert events == ["merge", "rotate"]
+    assert sink._rows_since_merge == 0
+
+    sink.pre_state_hook()
+    assert events == ["merge", "rotate"]
+
+    deleted = []
+    client = SimpleNamespace(delete_table=lambda ref, not_found_ok: deleted.append(str(ref)))
+    sink.table = SimpleNamespace(as_ref=lambda: "p.d.orders__stage")
+    monkeypatch.setattr(sink, "_get_bigquery_client", lambda: client)
+    monkeypatch.setattr("singer_sdk.sinks.BatchSink.clean_up", lambda self: None)
+    sink.clean_up()
+    assert events == ["merge", "rotate"]
+    assert deleted == ["p.d.orders__stage"]
+    assert sink.merge_target is None
