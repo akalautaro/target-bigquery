@@ -200,6 +200,9 @@ class BigQueryGcsStagingSink(BaseBigQuerySink):
                 timeout=self.config.get("timeout", 600),
                 job_config=bigquery.LoadJobConfig(**self.job_config),
             ).result()
+            # The staging table now holds rows the merge target lacks, even if their batch
+            # was counted before an earlier merge.
+            self._rows_since_merge = max(self._rows_since_merge, 1)
             self.logger.info("Data loaded successfully")
         else:
             self.logger.info("No data to load")

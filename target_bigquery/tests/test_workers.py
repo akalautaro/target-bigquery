@@ -502,6 +502,35 @@ def test_get_stream_components_for_job_refreshes_missing_or_closed_streams():
     assert worker.cache["parent"] == replacement
 
 
+def test_get_stream_components_for_job_closes_streams_at_the_open_stream_limit():
+    worker = object.__new__(storage_write.StorageWriteBatchWorker)
+    worker.cache = {}
+    worker.offsets = {}
+    events: list[str] = []
+    worker.wait = lambda drain=False: events.append(f"wait drain={drain}")
+    worker.close_cached_streams = lambda: events.append(f"close {sorted(worker.cache)}")
+    worker.get_stream_components = lambda client, job: (
+        f"stream-{job.parent}",
+        SimpleNamespace(_closed=False),
+        lambda request: request,
+    )
+    limit = storage_write.MAX_OPEN_STREAMS_PER_WORKER
+    parents = [f"t{i}" for i in range(limit)]
+
+    for parent in parents:
+        worker._get_stream_components_for_job(object(), SimpleNamespace(parent=parent))
+    # A job for a table that already has an open stream reuses it.
+    worker._get_stream_components_for_job(object(), SimpleNamespace(parent=parents[0]))
+    assert events == []
+    assert len(worker.cache) == limit
+
+    worker._get_stream_components_for_job(object(), SimpleNamespace(parent="new"))
+
+    assert events == ["wait drain=True", f"close {sorted(parents)}"]
+    assert list(worker.cache) == ["new"]
+    assert worker.offsets["new"] == 0
+
+
 def test_storage_write_worker_factory_selects_stream_or_batch_worker():
     stream_worker_cls = storage_write.BigQueryStorageWriteSink.worker_cls_factory(
         Process,
@@ -707,3 +736,31 @@ def test_storage_write_commit_failure_retains_streams(monkeypatch, failure, endo
     with pytest.raises(RuntimeError):
         target.drain_all(is_endofpipe=endofpipe)
     assert sink.open_streams == {(stream_name, stream)}
+
+
+def test_watchdog_reading_reports_pool_streams_and_main_thread():
+    target = object.__new__(TargetBigQuery)
+    target.queue = SimpleNamespace(qsize=lambda: 8)
+    target._jobs_enqueued = 12
+    alive, dead = FakeWorker(alive=True), FakeWorker(alive=False)
+    cast(Any, alive).cache = {"t1": None, "t2": None}
+    target.workers = [alive, dead]
+
+    queued, jobs, workers_alive, cached, _, main_thread = target._watchdog_reading()
+
+    assert (queued, jobs, workers_alive, cached) == (8, 12, 1, 2)
+    assert main_thread.startswith("target.py:")
+
+
+def test_watchdog_can_be_turned_off(monkeypatch):
+    import threading
+
+    import target_bigquery.target as target_module
+
+    monkeypatch.setenv(target_module.WATCHDOG_INTERVAL_ENV, "0")
+    target = object.__new__(TargetBigQuery)
+    before = threading.active_count()
+
+    target._start_watchdog()
+
+    assert threading.active_count() == before

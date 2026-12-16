@@ -15,7 +15,11 @@ from __future__ import annotations
 import copy
 import multiprocessing as mp
 import multiprocessing.dummy as mp_dummy
+import os
+import sys
+import threading
 import time
+import traceback
 import uuid
 from collections.abc import Callable, Sequence
 from importlib import metadata
@@ -62,6 +66,30 @@ WORKER_CAPACITY_FACTOR = 5
 """Jobs enqueued must exceed the number of active workers times this number."""
 WORKER_CREATION_MIN_INTERVAL = 5
 """Minimum time between worker creation attempts."""
+WATCHDOG_INTERVAL_ENV = "TARGET_BIGQUERY_WATCHDOG_SECONDS"
+"""Seconds between watchdog log lines (default 30). 0 turns the watchdog off."""
+WATCHDOG_STALL_TICKS = 4
+"""Identical watchdog readings in a row after which every thread's stack is logged."""
+_PER_STREAM_THREAD_NAMES = ("Thread-ConsumeBidirectionalStream", "consume_request_iterator")
+"""Threads gRPC and google-api-core start for each open AppendRows stream."""
+
+
+def _is_per_stream_thread(thread: threading.Thread) -> bool:
+    return any(name in thread.name for name in _PER_STREAM_THREAD_NAMES)
+
+
+def _describe_frame(frame: FrameType | None) -> str:
+    """Say where a thread is: its innermost frame, and the innermost one in this package."""
+    if frame is None:
+        return "unknown"
+    stack = traceback.extract_stack(frame)
+    innermost = stack[-1]
+    where = f"{os.path.basename(innermost.filename)}:{innermost.lineno} {innermost.name}"
+    package_dir = f"{os.sep}target_bigquery{os.sep}"
+    ours = next((f for f in reversed(stack) if package_dir in f.filename), None)
+    if ours is not None and ours is not innermost:
+        where += f" <- {os.path.basename(ours.filename)}:{ours.lineno} {ours.name}"
+    return where
 
 
 class TargetBigQuery(Target):
@@ -467,6 +495,80 @@ class TargetBigQuery(Target):
         self.worker_pings: dict[str, float] = {}
         self._jobs_enqueued = 0
         self._last_worker_creation = 0.0
+        self._start_watchdog()
+
+    def _start_watchdog(self) -> None:
+        """Log the worker pool every few seconds, and every thread's stack when nothing moves."""
+        interval = float(os.getenv(WATCHDOG_INTERVAL_ENV, "30"))
+        if interval <= 0:
+            return
+        threading.Thread(
+            target=self._watchdog,
+            args=(interval,),
+            name="target-bigquery-watchdog",
+            daemon=True,
+        ).start()
+
+    def _watchdog(self, interval: float) -> None:
+        tick = threading.Event()  # not time.sleep, which tests may patch
+        previous, unchanged = None, 0
+        while not tick.wait(interval):
+            try:
+                reading = self._watchdog_reading()
+                self.logger.info(
+                    "Watchdog: queue=%s jobs_enqueued=%s workers_alive=%s cached_streams=%s"
+                    " open_append_streams=%s main_thread=%s",
+                    *reading,
+                )
+                unchanged = unchanged + 1 if reading == previous else 0
+                previous = reading
+                if unchanged == WATCHDOG_STALL_TICKS:
+                    self.logger.warning(
+                        "Watchdog: nothing changed for %.0f s; logging every thread's stack.",
+                        unchanged * interval,
+                    )
+                    self._log_thread_stacks()
+            except Exception:  # the watchdog must never take the target down
+                self.logger.exception("Watchdog reading failed")
+
+    def _watchdog_reading(self) -> tuple[Any, ...]:
+        """Queue size, jobs not yet acknowledged, live workers, streams and the main thread."""
+        try:
+            queued: Any = self.queue.qsize()
+        except NotImplementedError:  # multiprocessing.Queue on macOS
+            queued = "n/a"
+        workers = list(self.workers)
+        # cached_streams and open_append_streams are only meaningful with the thread pool.
+        return (
+            queued,
+            self._jobs_enqueued,
+            sum(1 for worker in workers if cast(Any, worker).is_alive()),
+            sum(len(getattr(worker, "cache", ())) for worker in workers),
+            sum(
+                1 for thread in threading.enumerate() if thread.name == _PER_STREAM_THREAD_NAMES[0]
+            ),
+            _describe_frame(sys._current_frames().get(threading.main_thread().ident or 0)),
+        )
+
+    def _log_thread_stacks(self) -> None:
+        """Log the stack of every thread except the per-stream gRPC threads, which are counted."""
+        frames = sys._current_frames()
+        per_stream = 0
+        for thread in threading.enumerate():
+            if _is_per_stream_thread(thread):
+                per_stream += 1
+                continue
+            frame = frames.get(thread.ident or 0)
+            if frame is not None:
+                self.logger.warning(
+                    "Watchdog: stack of thread %s:\n%s",
+                    thread.name,
+                    "".join(traceback.format_stack(frame)),
+                )
+        self.logger.warning(
+            "Watchdog: %d per-stream gRPC threads not shown (two per open AppendRows stream).",
+            per_stream,
+        )
 
     @classproperty
     def plugin_version(self) -> str:
@@ -680,13 +782,21 @@ class TargetBigQuery(Target):
 
     def _clean_up_sinks(self) -> None:
         """Run end-of-pipe cleanup hooks for all active sinks."""
+        started = time.monotonic()
+        self.logger.info("Cleaning up %d sinks (final MERGE/overwrite)...", len(self._sinks_active))
         for sink in self._sinks_active.values():
             cast(BaseBigQuerySink, sink).clean_up()
+        self.logger.info("Sink clean-up finished in %.0f s.", time.monotonic() - started)
 
     def _run_pre_state_hooks(self) -> None:
         """Run pre-state hooks for all active sinks."""
+        started = time.monotonic()
+        self.logger.info(
+            "Running pre-state hooks (commit and MERGE) for %d sinks...", len(self._sinks_active)
+        )
         for sink in self._sinks_active.values():
             cast(BaseBigQuerySink, sink).pre_state_hook()
+        self.logger.info("Pre-state hooks finished in %.0f s.", time.monotonic() - started)
 
     def _validate_config(self, *, raise_errors: bool = True) -> list[str]:
         """Don't throw on config validation since our JSON schema doesn't seem to play well with meltano for whatever reason"""
