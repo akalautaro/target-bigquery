@@ -680,13 +680,21 @@ class TargetBigQuery(Target):
 
     def _clean_up_sinks(self) -> None:
         """Run end-of-pipe cleanup hooks for all active sinks."""
+        started = time.monotonic()
+        self.logger.info("Cleaning up %d sinks (final MERGE/overwrite)...", len(self._sinks_active))
         for sink in self._sinks_active.values():
             cast(BaseBigQuerySink, sink).clean_up()
+        self.logger.info("Sink clean-up finished in %.0f s.", time.monotonic() - started)
 
     def _run_pre_state_hooks(self) -> None:
         """Run pre-state hooks for all active sinks."""
+        started = time.monotonic()
+        self.logger.info(
+            "Running pre-state hooks (commit and MERGE) for %d sinks...", len(self._sinks_active)
+        )
         for sink in self._sinks_active.values():
             cast(BaseBigQuerySink, sink).pre_state_hook()
+        self.logger.info("Pre-state hooks finished in %.0f s.", time.monotonic() - started)
 
     def _validate_config(self, *, raise_errors: bool = True) -> list[str]:
         """Don't throw on config validation since our JSON schema doesn't seem to play well with meltano for whatever reason"""
