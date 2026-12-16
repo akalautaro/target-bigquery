@@ -11,6 +11,7 @@
 import datetime
 import gzip
 import json
+import logging
 import mmap
 import re
 import shutil
@@ -56,6 +57,37 @@ from singer_sdk.sinks import BatchSink
 from tenacity import retry, retry_if_exception_type, stop_after_attempt, wait_fixed
 
 from target_bigquery.constants import DEFAULT_SCHEMA, SDC_FIELDS
+
+logger = logging.getLogger(__name__)
+
+
+def wait_until_table_is_visible(
+    client: bigquery.Client,
+    table_ref: str,
+    *,
+    timeout: float = 5.0,
+    interval: float = 0.2,
+) -> bool:
+    """Wait for a table BigQuery just created, polling instead of sleeping blind.
+
+    0.8.0 slept 5 s after creating a table and another 2.5 s after creating the
+    temporary table used by upsert and overwrite. That is 7.5 s of dead time per
+    stream, and the tables are usually visible on the first poll.
+
+    The caller still waits at most ``timeout`` seconds, so the guarantee is
+    unchanged; what goes away is paying the full wait on every stream. Returns
+    ``False`` when the table did not appear in time, so the caller can log it and
+    continue exactly like the fixed sleep did.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            client.get_table(table_ref)
+            return True
+        except NotFound:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(interval)
 
 
 class IngestionStrategy(Enum):
@@ -328,8 +360,15 @@ class BigQueryTable:
                         **kwargs["table"],
                     )
                 )
-                # Wait for eventual consistency (for the sake of GRPC's default stream)
-                time.sleep(5)
+                # Wait for eventual consistency (for the sake of GRPC's default stream).
+                # Polling returns as soon as the table is readable; the old fixed
+                # sleep paid the full 5 s on every stream.
+                if not wait_until_table_is_visible(client, self.as_ref(), timeout=5.0):
+                    logger.warning(
+                        "Table %s was created but is not visible after 5 s; "
+                        "continuing anyway.",
+                        self.as_ref(),
+                    )
 
                 # the table was created
                 return True
@@ -578,7 +617,16 @@ class BaseBigQuerySink(BatchSink):
                 },
             },
         )
-        time.sleep(2.5)  # Wait for eventual consistency
+        # Wait for eventual consistency of the temporary table.
+        if not wait_until_table_is_visible(
+            self._get_bigquery_client(),
+            self.table.as_ref(),
+            timeout=2.5,
+        ):
+            logger.warning(
+                "Temporary table %s is not visible after 2.5 s; continuing anyway.",
+                self.table.as_ref(),
+            )
 
     def resolved_layout(self, key_properties: Sequence[str] | None = None) -> TableLayout:
         """Resolve partitioning, expiration, and clustering for this stream.
