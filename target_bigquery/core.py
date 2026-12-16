@@ -70,9 +70,9 @@ def wait_until_table_is_visible(
 ) -> bool:
     """Wait for a table BigQuery just created, polling instead of sleeping blind.
 
-    0.8.0 slept 5 s after creating a table and another 2.5 s after creating the
-    temporary table used by upsert and overwrite. That is 7.5 s of dead time per
-    stream, and the tables are usually visible on the first poll.
+    Table creation used to sleep 5 s, and the temporary table used by upsert and
+    overwrite another 2.5 s. That is 7.5 s of dead time per stream, and the tables
+    are usually visible on the first poll.
 
     The caller still waits at most ``timeout`` seconds, so the guarantee is
     unchanged; what goes away is paying the full wait on every stream. Returns
@@ -365,8 +365,7 @@ class BigQueryTable:
                 # sleep paid the full 5 s on every stream.
                 if not wait_until_table_is_visible(client, self.as_ref(), timeout=5.0):
                     logger.warning(
-                        "Table %s was created but is not visible after 5 s; "
-                        "continuing anyway.",
+                        "Table %s was created but is not visible after 5 s; continuing anyway.",
                         self.as_ref(),
                     )
 
