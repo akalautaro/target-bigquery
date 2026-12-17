@@ -63,7 +63,7 @@ logger = logging.getLogger(__name__)
 
 def wait_until_table_is_visible(
     client: bigquery.Client,
-    table_ref: str,
+    table_ref: bigquery.TableReference | str,
     *,
     timeout: float = 5.0,
     interval: float = 0.2,
