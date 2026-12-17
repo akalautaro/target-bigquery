@@ -17,6 +17,8 @@ def merge_sql(*, dedupe=False, keys=("id", "tenant")):
             "tenant": {"type": ["string", "null"]},
             "value": {"type": ["string", "null"]},
             "_sdc_deleted_at": {"type": ["string", "null"]},
+            "_sdc_extracted_at": {"type": ["string", "null"], "format": "date-time"},
+            "_sdc_received_at": {"type": ["string", "null"], "format": "date-time"},
         }
     )
     sink._key_properties = list(keys)
@@ -89,12 +91,15 @@ def test_replay_does_not_insert_another_nullable_key():
         assert db.execute("SELECT * FROM destination").fetchall() == [(None, "a", "first")]
 
 
+def dedupe_window(sql):
+    return re.search(r"ROW_NUMBER\(\) OVER \((.*?)\) = 1", sql).group(1)
+
+
 def test_dedup_groups_nullable_composite_keys_before_merge():
-    sql = merge_sql(dedupe=True)
-    window = re.search(r"ROW_NUMBER\(\) OVER \((.*?)\) = 1", sql).group(1)
-    assert (
-        window
-        == "PARTITION BY `id`, `tenant` ORDER BY _sdc_extracted_at DESC, _sdc_received_at DESC"
+    sql = merge_sql()
+    window = dedupe_window(sql)
+    assert window == (
+        "PARTITION BY `id`, `tenant` ORDER BY `_sdc_extracted_at` DESC, `_sdc_received_at` DESC"
     )
     with sqlite3.connect(":memory:") as db:
         db.execute("CREATE TABLE staging (id, tenant, value, _sdc_extracted_at, _sdc_received_at)")
@@ -111,8 +116,8 @@ def test_dedup_groups_nullable_composite_keys_before_merge():
             "FROM staging) WHERE n = 1 ORDER BY tenant"
         ).fetchall()
     assert rows == [(None, "a", "new"), (None, "b", "other")]
-    assert "ROW_NUMBER" not in merge_sql(dedupe=False)
-    assert "USING `orders__tmp` AS source" in sql
+    assert merge_sql(dedupe=True) == sql
+    assert "USING (SELECT * FROM `project`.`analytics`.`orders__tmp` WHERE TRUE QUALIFY" in sql
 
 
 @pytest.mark.parametrize("fixed", [False, True])
@@ -171,12 +176,23 @@ def test_transformed_nullable_keys_use_physical_names():
     )
 
 
-def test_duplicate_nullable_source_rows_remain_multiple_matches_without_dedup():
+def test_duplicate_nullable_source_rows_match_once_after_dedup():
+    sql = merge_sql()
+    staged = (
+        "SELECT NULL AS id, 'a' AS tenant, 1 AS _sdc_extracted_at, 1 AS _sdc_received_at "
+        "UNION ALL SELECT NULL, 'a', 1, 1"
+    )
     with sqlite3.connect(":memory:") as db:
-        matches = db.execute(
-            f"SELECT COUNT(*) FROM (SELECT NULL AS id, 'a' AS tenant) target "
-            "CROSS JOIN (SELECT NULL AS id, 'a' AS tenant UNION ALL SELECT NULL, 'a') source "
-            f"WHERE {predicate(merge_sql(dedupe=False))}"
-        ).fetchone()[0]
-    # BigQuery rejects multiple source matches for UPDATE; this test only counts matches.
-    assert matches == 2
+        raw, deduped = (
+            db.execute(
+                "SELECT COUNT(*) FROM (SELECT NULL AS id, 'a' AS tenant) target "
+                f"CROSS JOIN ({source}) source WHERE {predicate(sql)}"
+            ).fetchone()[0]
+            for source in (
+                staged,
+                f"SELECT * FROM (SELECT *, ROW_NUMBER() OVER ({dedupe_window(sql)}) AS n "
+                f"FROM ({staged})) WHERE n = 1",
+            )
+        )
+    # BigQuery rejects a MERGE where two source rows match one target row.
+    assert (raw, deduped) == (2, 1)
