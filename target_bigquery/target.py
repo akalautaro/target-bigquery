@@ -415,15 +415,8 @@ class TargetBigQuery(Target):
             ),
             default=False,
             description=(
-                "This option is only used if `upsert` is enabled for a stream. The selection"
-                " criteria for the stream's candidacy is the same as upsert. If the stream is"
-                " marked for deduping before upsert, we will create a _session scoped temporary"
-                " table during the merge transaction to dedupe the ingested records. This is useful"
-                " for streams that are not unique on the key properties during an ingest but are"
-                " unique in the source system. Data lake ingestion is often a good example of this"
-                " where the same unique record may exist in the lake at different points in time"
-                " from different extracts."
-                " String booleans and pattern strings are accepted for env-based configuration."
+                "Accepted for compatibility and has no effect: every MERGE keeps one staged row"
+                " per key, the one with the latest `_sdc_extracted_at` (then `_sdc_received_at`)."
             ),
         ),
         th.Property(

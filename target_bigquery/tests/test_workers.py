@@ -766,3 +766,101 @@ def test_watchdog_can_be_turned_off(monkeypatch):
     target._start_watchdog()
 
     assert threading.active_count() == before
+
+
+class FlakyDispatch:
+    """Raise for the first `failures` sends, then return a future."""
+
+    def __init__(self, failures: int) -> None:
+        self.failures = failures
+        self.sent: list[Any] = []
+
+    def __call__(self, request: Any) -> Any:
+        self.sent.append(request)
+        if len(self.sent) <= self.failures:
+            raise RuntimeError("There was a problem opening the stream.")
+        return FakeFuture()
+
+
+def make_dispatching_worker(monkeypatch, dispatch: FlakyDispatch) -> tuple[Any, list[str]]:
+    worker = make_storage_dispatch_worker()
+    warnings: list[str] = []
+    worker.logger = SimpleNamespace(
+        info=lambda *args: None, warning=lambda message, *args: warnings.append(message % args)
+    )
+    worker.awaiting = []
+    worker._get_stream_components_for_job = lambda client, job: ("streams/_default", None, dispatch)
+    worker._generate_request_for_job = lambda job, write_stream: object()
+    monkeypatch.setattr(storage_write, "sleep", lambda seconds: None)
+    return worker, warnings
+
+
+def make_append_job(replay_safe: bool) -> Any:
+    rows = types.ProtoRows()
+    rows.serialized_rows.extend([b"a", b"b"])
+    return SimpleNamespace(data=rows, replay_safe=replay_safe, attempts=1)
+
+
+def test_send_job_sends_a_replay_safe_append_again_after_a_failed_send(monkeypatch):
+    dispatch = FlakyDispatch(failures=1)
+    worker, warnings = make_dispatching_worker(monkeypatch, dispatch)
+
+    assert worker._send_job(object(), make_append_job(replay_safe=True)) == "streams/_default"
+
+    assert len(dispatch.sent) == 2
+    assert len(worker.awaiting) == 1
+    assert "sending it again (attempt 2 of 5)" in warnings[0]
+
+
+def test_send_job_gives_up_on_a_replay_safe_append_after_the_last_attempt(monkeypatch):
+    dispatch = FlakyDispatch(failures=storage_write.DISPATCH_ATTEMPTS)
+    worker, _ = make_dispatching_worker(monkeypatch, dispatch)
+
+    with pytest.raises(storage_write.AppendDispatchError, match="after 5 attempt"):
+        worker._send_job(object(), make_append_job(replay_safe=True))
+
+    assert len(dispatch.sent) == storage_write.DISPATCH_ATTEMPTS
+    assert worker.awaiting == []
+
+
+def test_send_job_does_not_send_again_when_copies_would_reach_the_table(monkeypatch):
+    dispatch = FlakyDispatch(failures=1)
+    worker, warnings = make_dispatching_worker(monkeypatch, dispatch)
+
+    with pytest.raises(storage_write.AppendDispatchError, match="2 rows .* after 1 attempt"):
+        worker._send_job(object(), make_append_job(replay_safe=False))
+
+    assert len(dispatch.sent) == 1
+    assert warnings == []
+
+
+def test_handle_dispatch_error_stops_instead_of_requeueing_an_uncertain_append():
+    worker = make_storage_dispatch_worker()
+    closed: list[bool] = []
+    worker.close_cached_streams = lambda: closed.append(True)
+    job = SimpleNamespace(attempts=1)
+    exc = storage_write.AppendDispatchError("may have been written")
+
+    with pytest.raises(storage_write.AppendDispatchError):
+        worker._handle_dispatch_error(job, exc)
+
+    assert worker.queue.items == []
+    assert first_error_message(worker.error_notifier)[0] is exc
+    assert closed == [True]
+
+
+@pytest.mark.parametrize("merge_target,replay_safe", [(object(), True), (None, False)])
+def test_storage_write_jobs_are_replay_safe_only_when_the_sink_merges(merge_target, replay_safe):
+    sink = object.__new__(storage_write.BigQueryStorageWriteSink)
+    sink.merge_target = merge_target
+    sink.global_queue = queue = FakeQueue()
+    queue.qsize = lambda: 0  # type: ignore[attr-defined]
+    sink.increment_jobs_enqueued = lambda: None
+    sink.parent = "projects/p/datasets/d/tables/t"
+    sink.template = types.AppendRowsRequest()
+    sink.stream_notifier = object()
+    sink.proto_rows = types.ProtoRows()
+
+    sink.process_batch({})
+
+    assert queue.items[0].replay_safe is replay_safe

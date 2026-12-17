@@ -30,7 +30,6 @@ import orjson
 from google.cloud.bigquery import SchemaField
 from google.cloud.bigquery_storage_v1 import BigQueryWriteClient, exceptions, types, writer
 from google.protobuf import json_format, message
-from tenacity import retry, stop_after_attempt, wait_fixed
 
 from target_bigquery.core import (
     BaseBigQuerySink,
@@ -56,6 +55,11 @@ queues a stream past that limit without an error or a deadline, so an append on 
 gets a response. Keep MAX_OPEN_STREAMS_PER_WORKER times the number of workers well below 100.
 """
 
+DISPATCH_ATTEMPTS = 5
+"""Sends of one append, for a job whose rows may land twice (Job.replay_safe)."""
+DISPATCH_RETRY_WAIT = 2.0
+"""Seconds between those sends. The client renews a failed connection in the background."""
+
 Dispatcher = Callable[[types.AppendRowsRequest], writer.AppendRowsFuture]
 StreamComponents = tuple[str, writer.AppendRowsStream, Dispatcher]
 
@@ -69,11 +73,7 @@ def get_application_stream(client: BigQueryWriteClient, job: "Job") -> StreamCom
     append_rows_stream = writer.AppendRowsStream(client, job.template)
     rv = (write_stream.name, append_rows_stream)
     job.stream_notifier.send(rv)
-    return *rv, retry(
-        wait=wait_fixed(2),
-        stop=stop_after_attempt(5),
-        reraise=True,
-    )(append_rows_stream.send)
+    return *rv, append_rows_stream.send
 
 
 def get_default_stream(client: BigQueryWriteClient, job: "Job") -> StreamComponents:
@@ -84,11 +84,7 @@ def get_default_stream(client: BigQueryWriteClient, job: "Job") -> StreamCompone
     append_rows_stream = writer.AppendRowsStream(client, job.template)
     rv = (job.template.write_stream, append_rows_stream)
     job.stream_notifier.send(rv)
-    return *rv, retry(
-        wait=wait_fixed(2),
-        stop=stop_after_attempt(5),
-        reraise=True,
-    )(append_rows_stream.send)
+    return *rv, append_rows_stream.send
 
 
 def generate_request(
@@ -186,6 +182,10 @@ def serialize_json_fields(record: dict[str, Any], schema: Iterable[SchemaField])
     return record
 
 
+class AppendDispatchError(RuntimeError):
+    """An append failed after it may have reached BigQuery; sending it again may duplicate rows."""
+
+
 class Job:
     """Encapsulate information required to execute a job
 
@@ -198,12 +198,17 @@ class Job:
         template: types.AppendRowsRequest,
         stream_notifier: Connection,
         data: types.ProtoRows,
+        replay_safe: bool = False,
     ) -> None:
         self.parent = parent
         self.template = template
         self.stream_notifier = stream_notifier
         self.data = data
         self.attempts = 1
+        self.replay_safe = replay_safe
+        """Whether the rows may be sent again after a send that failed and may have reached
+        BigQuery. True for a sink that MERGEs its staging table, since the MERGE keeps one row
+        per key; a sink without a key would keep both copies."""
 
 
 class StorageWriteBatchWorker(BaseWorker):
@@ -253,11 +258,38 @@ class StorageWriteBatchWorker(BaseWorker):
             return None
 
     def _send_job(self, client: BigQueryWriteClient, job: Job) -> str:
-        """Send a job to the storage write API and return the stream path."""
-        write_stream, _, dispatch = self._get_stream_components_for_job(client, job)
-        request = self._generate_request_for_job(job, write_stream)
-        self.awaiting.append(dispatch(request))
-        return write_stream
+        """Send a job to the storage write API and return the stream path.
+
+        A send can fail after BigQuery accepted its rows: opening a stream sends the first
+        request before it can fail. The default stream does not dedupe a resent append, so the
+        rows are sent again only when job.replay_safe. Otherwise the failure stops the run.
+        """
+        attempts = DISPATCH_ATTEMPTS if job.replay_safe else 1
+        rows = len(job.data.serialized_rows)
+        for attempt in range(1, attempts + 1):
+            write_stream, _, dispatch = self._get_stream_components_for_job(client, job)
+            request = self._generate_request_for_job(job, write_stream)
+            try:
+                self.awaiting.append(dispatch(request))
+                return write_stream
+            except Exception as exc:
+                if attempt == attempts:
+                    raise AppendDispatchError(
+                        f"Storage Write append of {rows} rows to {write_stream} failed after"
+                        f" {attempt} attempt(s), and BigQuery may have written them: {exc!r}"
+                    ) from exc
+                self.logger.warning(
+                    "Storage Write append of %d rows to %s failed (%r); sending it again"
+                    " (attempt %d of %d). If the failed send reached BigQuery, the rows land"
+                    " twice and the MERGE keeps one per key.",
+                    rows,
+                    write_stream,
+                    exc,
+                    attempt + 1,
+                    attempts,
+                )
+                sleep(DISPATCH_RETRY_WAIT)
+        raise AssertionError("unreachable")
 
     def _get_stream_components_for_job(
         self, client: BigQueryWriteClient, job: Job
@@ -283,6 +315,11 @@ class StorageWriteBatchWorker(BaseWorker):
 
     def _handle_dispatch_error(self, job: Job, exc: Exception) -> None:
         """Handle a failed append dispatch by retrying or recycling the stream."""
+        if isinstance(exc, AppendDispatchError):
+            # The rows may already be in BigQuery: requeueing them could write them twice.
+            self.error_notifier.send((exc, self.serialize_exception(exc)))
+            self.close_cached_streams()
+            raise exc
         job.attempts += 1
         self.logger.info(f"job.attempts : {job.attempts}")
         self.max_errors_before_recycle -= 1
@@ -457,6 +494,7 @@ class BigQueryStorageWriteSink(BaseBigQuerySink):
                 template=self.template,
                 data=self.proto_rows,
                 stream_notifier=self.stream_notifier,
+                replay_safe=self.merge_target is not None,
             )
         )
         self.increment_jobs_enqueued()
