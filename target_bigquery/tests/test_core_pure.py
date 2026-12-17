@@ -282,25 +282,6 @@ def test_overwrite_candidate_selection_uses_last_matching_pattern(config, expect
     assert make_sink(config)._is_overwrite_candidate() is expected
 
 
-@pytest.mark.parametrize(
-    "config,expected",
-    [
-        ({}, False),
-        ({"dedupe_before_upsert": False}, False),
-        ({"dedupe_before_upsert": True}, True),
-        ({"dedupe_before_upsert": "false"}, False),
-        ({"dedupe_before_upsert": "true"}, True),
-        ({"dedupe_before_upsert": "orders,!orders"}, False),
-        ({"dedupe_before_upsert": "customers,orders"}, True),
-        ({"dedupe_before_upsert": ["customers", "orders"]}, True),
-        ({"dedupe_before_upsert": ["orders", "!orders"]}, False),
-        ({"dedupe_before_upsert": ["!orders", "orders"]}, True),
-    ],
-)
-def test_dedupe_before_upsert_candidate_selection_uses_last_matching_pattern(config, expected):
-    assert make_sink(config)._is_dedupe_before_upsert_candidate() is expected
-
-
 def test_table_name_normalizes_singer_stream_names_for_bigquery():
     sink = make_sink({}, stream_name="Salesforce.Account-Owner")
 
@@ -1152,3 +1133,47 @@ def test_wait_until_table_is_visible_gives_up_after_the_timeout(monkeypatch):
     monkeypatch.setattr(core_time, "sleep", lambda _: pytest.fail("slept past the deadline"))
     assert not wait_until_table_is_visible(SimpleNamespace(get_table=get_table), "p.d.t", timeout=0)
 
+
+@pytest.mark.parametrize("dedupe_before_upsert", [False, True])
+def test_merge_table_keeps_the_latest_staged_row_per_key(dedupe_before_upsert):
+    """A key staged twice must not make the MERGE fail, whatever the old setting says."""
+    sink = make_merge_sink(
+        {
+            "id": {"type": ["integer", "null"]},
+            "value": {"type": ["string", "null"]},
+            "_sdc_extracted_at": {"type": ["string", "null"], "format": "date-time"},
+            "_sdc_received_at": {"type": ["string", "null"], "format": "date-time"},
+        }
+    )
+    sink._config["dedupe_before_upsert"] = dedupe_before_upsert
+    merge_target = cast(BigQueryTable, sink.merge_target)
+    target_table = bigquery.Table(
+        merge_target.as_ref(),
+        schema=[bigquery.SchemaField("id", "INTEGER"), bigquery.SchemaField("value", "STRING")],
+    )
+    client = FakeBigQueryClient(target_table)
+
+    sink.merge_table(cast(Any, client))
+
+    sql = client.queries[0]
+    assert (
+        "USING (SELECT * FROM `project`.`analytics`.`orders__tmp` WHERE TRUE QUALIFY ROW_NUMBER()"
+        " OVER (PARTITION BY `id` ORDER BY `_sdc_extracted_at` DESC, `_sdc_received_at` DESC) = 1)"
+        " AS source ON " in sql
+    )
+    assert "TEMP TABLE" not in sql
+    assert sql.rstrip().endswith("DROP TABLE IF EXISTS `project`.`analytics`.`orders__tmp`;")
+
+
+def test_merge_table_dedupes_staged_rows_without_metadata_columns():
+    sink = make_merge_sink({"id": {"type": ["integer", "null"]}, "v": {"type": ["string", "null"]}})
+    merge_target = cast(BigQueryTable, sink.merge_target)
+    target_table = bigquery.Table(
+        merge_target.as_ref(),
+        schema=[bigquery.SchemaField("id", "INTEGER"), bigquery.SchemaField("v", "STRING")],
+    )
+    client = FakeBigQueryClient(target_table)
+
+    sink.merge_table(cast(Any, client))
+
+    assert "QUALIFY ROW_NUMBER() OVER (PARTITION BY `id`) = 1)" in client.queries[0]
