@@ -760,11 +760,13 @@ def test_watchdog_reading_reports_pool_streams_and_main_thread():
     target._jobs_enqueued = 12
     alive, dead = FakeWorker(alive=True), FakeWorker(alive=False)
     cast(Any, alive).cache = {"t1": None, "t2": None}
+    cast(Any, dead).cache = {"t3": None}  # a finished worker keeps its cache until culled
     target.workers = [alive, dead]
+    target._sink_hooks_done = 5
 
-    queued, jobs, workers_alive, cached, _, main_thread = target._watchdog_reading()
+    queued, jobs, workers_alive, cached, _, hooks_done, main_thread = target._watchdog_reading()
 
-    assert (queued, jobs, workers_alive, cached) == (8, 12, 1, 2)
+    assert (queued, jobs, workers_alive, cached, hooks_done) == (8, 12, 1, 2, 5)
     assert main_thread.startswith("target.py:")
 
 

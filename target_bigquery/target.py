@@ -102,6 +102,8 @@ class TargetBigQuery(Target):
     """Target for BigQuery."""
 
     _MAX_RECORD_AGE_IN_MINUTES = 5.0
+    _sink_hooks_done = 0
+    """Pre-state and clean-up hooks finished so far. The watchdog counts a change as progress."""
 
     name = "target-bigquery"
     package_name = "z3-target-bigquery"
@@ -543,7 +545,7 @@ class TargetBigQuery(Target):
                 reading = self._watchdog_reading()
                 self.logger.info(
                     "Watchdog: queue=%s jobs_enqueued=%s workers_alive=%s cached_streams=%s"
-                    " open_append_streams=%s main_thread=%s",
+                    " open_append_streams=%s sink_hooks_done=%s main_thread=%s",
                     *reading,
                 )
                 unchanged = unchanged + 1 if reading == previous else 0
@@ -558,21 +560,28 @@ class TargetBigQuery(Target):
                 self.logger.exception("Watchdog reading failed")
 
     def _watchdog_reading(self) -> tuple[Any, ...]:
-        """Queue size, jobs not yet acknowledged, live workers, streams and the main thread."""
+        """Queue size, jobs not yet acknowledged, live workers, streams, hooks and the main thread.
+
+        A checkpoint runs one MERGE after another on the main thread, and each waits on the same
+        line, so the main thread's position alone looks stalled. The count of finished hooks moves.
+        """
         try:
             queued: Any = self.queue.qsize()
         except NotImplementedError:  # multiprocessing.Queue on macOS
             queued = "n/a"
         workers = list(self.workers)
+        alive = [worker for worker in workers if cast(Any, worker).is_alive()]
         # cached_streams and open_append_streams are only meaningful with the thread pool.
+        # A finished worker keeps its cache until the pool culls it, so count live workers only.
         return (
             queued,
             self._jobs_enqueued,
-            sum(1 for worker in workers if cast(Any, worker).is_alive()),
-            sum(len(getattr(worker, "cache", ())) for worker in workers),
+            len(alive),
+            sum(len(getattr(worker, "cache", ())) for worker in alive),
             sum(
                 1 for thread in threading.enumerate() if thread.name == _PER_STREAM_THREAD_NAMES[0]
             ),
+            self._sink_hooks_done,
             _describe_frame(sys._current_frames().get(threading.main_thread().ident or 0)),
         )
 
@@ -952,19 +961,30 @@ class TargetBigQuery(Target):
     def _clean_up_sinks(self) -> None:
         """Run end-of-pipe cleanup hooks for all active sinks."""
         started = time.monotonic()
-        self.logger.info("Cleaning up %d sinks (final MERGE/overwrite)...", len(self._sinks_active))
-        for sink in self._sinks_active.values():
-            cast(BaseBigQuerySink, sink).clean_up()
+        sinks = [cast(BaseBigQuerySink, sink) for sink in self._sinks_active.values()]
+        self.logger.info(
+            "Cleaning up %d sinks (final MERGE/overwrite), %d of them with staged rows to MERGE...",
+            len(sinks),
+            sum(1 for sink in sinks if sink.has_rows_to_merge),
+        )
+        for sink in sinks:
+            sink.clean_up()
+            self._sink_hooks_done += 1
         self.logger.info("Sink clean-up finished in %.0f s.", time.monotonic() - started)
 
     def _run_pre_state_hooks(self) -> None:
         """Run pre-state hooks for all active sinks."""
         started = time.monotonic()
+        sinks = [cast(BaseBigQuerySink, sink) for sink in self._sinks_active.values()]
         self.logger.info(
-            "Running pre-state hooks (commit and MERGE) for %d sinks...", len(self._sinks_active)
+            "Running pre-state hooks (commit and MERGE) for %d sinks, %d of them with staged rows"
+            " to MERGE...",
+            len(sinks),
+            sum(1 for sink in sinks if sink.has_rows_to_merge),
         )
-        for sink in self._sinks_active.values():
-            cast(BaseBigQuerySink, sink).pre_state_hook()
+        for sink in sinks:
+            sink.pre_state_hook()
+            self._sink_hooks_done += 1
         self.logger.info("Pre-state hooks finished in %.0f s.", time.monotonic() - started)
 
     def _validate_config(self, *, raise_errors: bool = True) -> list[str]:

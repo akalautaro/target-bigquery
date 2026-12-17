@@ -508,3 +508,66 @@ def test_checkpoint_skips_merge_for_sinks_without_new_rows(monkeypatch):
     assert events == ["merge", "rotate"]
     assert deleted == ["p.d.orders__stage"]
     assert sink.merge_target is None
+
+
+def test_every_merge_logs_its_staged_row_count(monkeypatch, caplog):
+    """Checkpoint and clean-up MERGEs both log their row count, so the log adds up."""
+    sink = object.__new__(BigQueryBatchJobDenormalizedSink)
+    sink.merge_target = cast(Any, "p.d.orders")
+    sink.logger = logging.getLogger("merge-log-test")
+    monkeypatch.setattr(sink, "_get_bigquery_client", lambda: None)
+    monkeypatch.setattr(sink, "merge_table", lambda **kwargs: None)
+    monkeypatch.setattr(sink, "_create_overwrite_table", lambda: None)
+    monkeypatch.setattr("singer_sdk.sinks.BatchSink.clean_up", lambda self: None)
+    caplog.set_level(logging.INFO, logger="merge-log-test")
+
+    sink._rows_since_merge = 7
+    sink.pre_state_hook()
+    sink._rows_since_merge = 3
+    sink.clean_up()
+
+    merged = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Merged ")]
+    assert [message.rsplit(" in ", 1)[0] for message in merged] == [
+        "Merged 7 staged rows into p.d.orders",
+        "Merged 3 staged rows into p.d.orders",
+    ]
+    assert sink._rows_since_merge == 0
+
+
+def test_hooks_log_how_many_sinks_merge_and_count_as_watchdog_progress(caplog):
+    """The hook logs say how many sinks have rows to MERGE; each finished hook is progress."""
+    from types import SimpleNamespace
+
+    calls: list[tuple[str, str]] = []
+
+    def fake_sink(name: str, has_rows: bool) -> Any:
+        return SimpleNamespace(
+            has_rows_to_merge=has_rows,
+            pre_state_hook=lambda: calls.append(("pre_state_hook", name)),
+            clean_up=lambda: calls.append(("clean_up", name)),
+        )
+
+    target = object.__new__(TargetBigQuery)
+    target._sinks_active = {"a": fake_sink("a", True), "b": fake_sink("b", False)}
+    caplog.set_level(logging.INFO)
+
+    target._run_pre_state_hooks()
+    assert target._sink_hooks_done == 2
+    target._clean_up_sinks()
+    assert target._sink_hooks_done == 4
+
+    assert calls == [
+        ("pre_state_hook", "a"),
+        ("pre_state_hook", "b"),
+        ("clean_up", "a"),
+        ("clean_up", "b"),
+    ]
+    messages = [record.getMessage() for record in caplog.records]
+    assert (
+        "Running pre-state hooks (commit and MERGE) for 2 sinks, 1 of them with staged rows"
+        " to MERGE..." in messages
+    )
+    assert (
+        "Cleaning up 2 sinks (final MERGE/overwrite), 1 of them with staged rows to MERGE..."
+        in messages
+    )
